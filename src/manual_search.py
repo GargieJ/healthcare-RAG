@@ -98,7 +98,16 @@ def search_manuals(query, top_k=5, product_name=None):
             "similarity_score": float(1 - distance)
         })
 
-    return retrieved_chunks
+        # Filter out weak semantic matches
+    MIN_SIMILARITY = 0.65
+
+    filtered_chunks = [
+        chunk
+        for chunk in retrieved_chunks
+        if chunk["similarity_score"] >= MIN_SIMILARITY
+    ]
+
+    return filtered_chunks
 
 
 # --------------------------------------------------

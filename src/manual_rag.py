@@ -1,4 +1,5 @@
 
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -58,7 +59,56 @@ def extract_answer(response):
 
 
 # ==========================================
-# 4. GENERATE ANSWER
+# 4. VERIFY GENERATED CITATIONS
+# ==========================================
+
+def verify_citations(answer, retrieved_chunks):
+
+    valid_sources = {
+        (
+            chunk["source_file"],
+            str(chunk["page_number"])
+        )
+        for chunk in retrieved_chunks
+    }
+
+    citation_pattern = (
+        r"\[Source:\s*([^,\]]+),\s*Page\s*(\d+)\]"
+    )
+
+    citations = re.findall(
+        citation_pattern,
+        answer
+    )
+
+    verified = []
+    unverified = []
+
+    for source, page in citations:
+
+        citation = (
+            source.strip(),
+            page.strip()
+        )
+
+        if citation in valid_sources:
+            verified.append(citation)
+        else:
+            unverified.append(citation)
+
+    return {
+        "total_citations": len(citations),
+        "verified_citations": verified,
+        "unverified_citations": unverified,
+        "all_citations_valid": (
+            len(citations) > 0
+            and len(unverified) == 0
+        )
+    }
+
+
+# ==========================================
+# 5. GENERATE MANUAL ANSWER
 # ==========================================
 
 def generate_manual_answer(question, product_name=None):
@@ -82,7 +132,13 @@ def generate_manual_answer(question, product_name=None):
                 "in the available Philips manuals."
             ),
             "model_used": None,
-            "retrieved_chunks": []
+            "retrieved_chunks": [],
+            "citation_verification": {
+                "total_citations": 0,
+                "verified_citations": [],
+                "unverified_citations": [],
+                "all_citations_valid": False
+            }
         }
 
     # Step 3: Prepare context
@@ -190,23 +246,88 @@ ANSWER:
             "Please try again later."
         )
 
-    # Step 7: Return complete result
+    # Step 7: Verify citations
 
-    result = {
+    citation_verification = verify_citations(
+        answer,
+        retrieved_chunks
+    )
+
+    # Step 8: Return complete result
+
+    return {
         "question": question,
         "answer": answer,
         "model_used": successful_model,
-        "retrieved_chunks": retrieved_chunks
+        "retrieved_chunks": retrieved_chunks,
+        "citation_verification": citation_verification
     }
-
-    return result
 
 
 # ==========================================
-# 5. MAIN INTERACTION LOOP
+# 6. DISPLAY RESULTS
+# ==========================================
+
+def display_result(result):
+
+    print("\n" + "=" * 60)
+    print("GENERATED ANSWER")
+    print("=" * 60)
+
+    print(result["answer"])
+
+    print("\nModel used:", result["model_used"] or "None")
+
+    # Citation verification
+
+    verification = result["citation_verification"]
+
+    print("\nCitation Verification:")
+    print("Total citations:", verification["total_citations"])
+    print("Verified citations:", verification["verified_citations"])
+    print("Unverified citations:", verification["unverified_citations"])
+    print("All citations valid:", verification["all_citations_valid"])
+
+    # Retrieved chunks
+
+    print("\n" + "=" * 60)
+    print("RETRIEVED CHUNKS")
+    print("=" * 60)
+
+    if not result["retrieved_chunks"]:
+        print("No relevant chunks retrieved.")
+        return
+
+    for index, chunk in enumerate(
+        result["retrieved_chunks"],
+        start=1
+    ):
+
+        print(f"\nChunk {index}")
+        print("-" * 40)
+
+        print("Source:", chunk["source_file"])
+        print("Product:", chunk["product_name"])
+        print("Document type:", chunk["document_type"])
+        print("Page:", chunk["page_number"])
+
+        print(
+            "Similarity:",
+            round(chunk["similarity_score"], 4)
+        )
+
+        print("\nContent:")
+        print(chunk["text"])
+
+
+# ==========================================
+# 7. MAIN INTERACTION LOOP
 # ==========================================
 
 if __name__ == "__main__":
+
+    print("\nPHILIPS MANUAL RAG ASSISTANT")
+    print("=" * 60)
 
     while True:
 
@@ -223,48 +344,27 @@ if __name__ == "__main__":
         if not question.strip():
             continue
 
-        # Currently testing with one specific product
+        # Dynamic product selection
 
-        result = generate_manual_answer(
-            question,
-            product_name="DreamWear Full Face Mask"
-        )
+        product_name = input(
+            "\nEnter product name "
+            "(or press Enter to search all products): "
+        ).strip()
 
-        # Display generated answer
+        if not product_name:
+            product_name = None
 
-        print("\n" + "=" * 60)
-        print("GENERATED ANSWER")
-        print("=" * 60)
+        # Generate answer
 
-        print(result["answer"])
+        try:
 
-        print("\nModel used:", result["model_used"] or "None")
-
-        # Display retrieved chunks
-
-        print("\n" + "=" * 60)
-        print("RETRIEVED CHUNKS")
-        print("=" * 60)
-
-        for index, chunk in enumerate(
-            result["retrieved_chunks"],
-            start=1
-        ):
-
-            print(f"\nChunk {index}")
-            print("-" * 40)
-
-            print("Source:", chunk["source_file"])
-            print("Product:", chunk["product_name"])
-            print("Document type:", chunk["document_type"])
-            print("Page:", chunk["page_number"])
-
-            print(
-                "Similarity:",
-                round(chunk["similarity_score"], 4)
+            result = generate_manual_answer(
+                question,
+                product_name=product_name
             )
 
-            print("\nContent:")
-            print(chunk["text"])
+            display_result(result)
 
-        print("\n" + "=" * 60)
+        except Exception as error:
+
+            print("\nAn unexpected error occurred:", error)
