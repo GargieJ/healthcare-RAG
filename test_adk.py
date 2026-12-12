@@ -26,6 +26,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from src.philips_agent.agent import root_agent
+from src.philips_agent.guardrail_agent import guardrail_agent
 from src.philips_agent.chat import structure_response
 from src.manual_rag import generate_manual_answer
 
@@ -37,12 +38,26 @@ from src.manual_rag import generate_manual_answer
 APP_NAME = "philips_healthcare_rag"
 USER_ID = "test_user"
 
+GUARDRAIL_APP_NAME = "philips_guardrail_app"
+
 session_service = InMemorySessionService()
 
+guardrail_session_service = InMemorySessionService()
+
+
+# Query Rewriter Runner
 runner = Runner(
     agent=root_agent,
     app_name=APP_NAME,
     session_service=session_service
+)
+
+
+# Query Guardrail Runner
+guardrail_runner = Runner(
+    agent=guardrail_agent,
+    app_name=GUARDRAIL_APP_NAME,
+    session_service=guardrail_session_service
 )
 
 
@@ -63,10 +78,10 @@ def extract_text(event):
 
 
 # -----------------------------------------
-# HELPER: PARSE REWRITER JSON
+# HELPER: PARSE JSON OUTPUT
 # -----------------------------------------
 
-def parse_rewriter_output(raw_output):
+def parse_json_output(raw_output):
 
     cleaned = raw_output.strip()
 
@@ -78,13 +93,22 @@ def parse_rewriter_output(raw_output):
     )
 
     try:
-        result = json.loads(cleaned)
+        return json.loads(cleaned)
 
     except json.JSONDecodeError as error:
 
         raise ValueError(
-            f"Query rewriter returned invalid JSON:\n{raw_output}"
+            f"Agent returned invalid JSON:\n{raw_output}"
         ) from error
+
+
+# -----------------------------------------
+# HELPER: PARSE REWRITER OUTPUT
+# -----------------------------------------
+
+def parse_rewriter_output(raw_output):
+
+    result = parse_json_output(raw_output)
 
     required_fields = [
         "standalone_query",
@@ -102,7 +126,7 @@ def parse_rewriter_output(raw_output):
                 f"Missing field in rewriter output: {field}"
             )
 
-    # Backward compatibility with older rewriter output
+    # Backward compatibility
     if "product_names" not in result:
 
         if result["product_name"]:
@@ -115,6 +139,48 @@ def parse_rewriter_output(raw_output):
         raise ValueError(
             "product_names must be a JSON list."
         )
+
+    return result
+
+
+# -----------------------------------------
+# HELPER: PARSE GUARDRAIL OUTPUT
+# -----------------------------------------
+
+def parse_guardrail_output(raw_output):
+
+    result = parse_json_output(raw_output)
+
+    required_fields = [
+        "decision",
+        "reason",
+        "response"
+    ]
+
+    for field in required_fields:
+
+        if field not in result:
+
+            raise ValueError(
+                f"Missing field in guardrail output: {field}"
+            )
+
+    decision = result["decision"]
+
+    if decision not in ["ALLOW", "CLARIFY", "REJECT"]:
+
+        raise ValueError(
+            f"Invalid guardrail decision: {decision}"
+        )
+
+    if decision in ["CLARIFY", "REJECT"]:
+
+        if not result["response"]:
+
+            raise ValueError(
+                "Guardrail must provide a response for "
+                "CLARIFY or REJECT decisions."
+            )
 
     return result
 
@@ -153,6 +219,63 @@ async def save_session_message(
 
 
 # -----------------------------------------
+# HELPER: RUN QUERY GUARDRAIL
+# -----------------------------------------
+
+async def run_query_guardrail(
+    standalone_query,
+    product_names,
+    topic
+):
+
+    # Use an isolated session for the guardrail.
+    # This prevents its internal evaluation messages
+    # from interfering with query rewriter history.
+
+    session = await guardrail_session_service.create_session(
+        app_name=GUARDRAIL_APP_NAME,
+        user_id=USER_ID
+    )
+
+    guardrail_input = {
+        "standalone_query": standalone_query,
+        "product_names": product_names,
+        "topic": topic
+    }
+
+    message = types.Content(
+        role="user",
+        parts=[
+            types.Part.from_text(
+                text=json.dumps(
+                    guardrail_input,
+                    ensure_ascii=False
+                )
+            )
+        ]
+    )
+
+    raw_output = None
+
+    async for event in guardrail_runner.run_async(
+        user_id=USER_ID,
+        session_id=session.id,
+        new_message=message
+    ):
+
+        if event.is_final_response():
+            raw_output = extract_text(event)
+
+    if not raw_output:
+
+        raise ValueError(
+            "Guardrail did not return a decision."
+        )
+
+    return parse_guardrail_output(raw_output)
+
+
+# -----------------------------------------
 # PROCESS ONE USER QUESTION
 # -----------------------------------------
 
@@ -163,7 +286,7 @@ async def ask_agent(session_id, question):
     # -------------------------------------
 
     print(
-        "\n[1/3] ADK is understanding your question "
+        "\n[1/4] ADK is understanding your question "
         "and identifying the relevant products...\n"
     )
 
@@ -201,7 +324,7 @@ async def ask_agent(session_id, question):
         print(error)
         return
 
-    # Handle clarification
+    # Handle rewriter clarification
 
     if rewrite["needs_clarification"]:
 
@@ -265,11 +388,51 @@ async def ask_agent(session_id, question):
     )
 
     # -------------------------------------
-    # STEP 2: RAG RETRIEVAL + GENERATION
+    # STEP 2: QUERY GUARDRAIL
     # -------------------------------------
 
     print(
-        "\n[2/3] Retrieving manual content "
+        "\n[2/4] Checking query relevance and scope...\n"
+    )
+
+    guardrail_result = await run_query_guardrail(
+        standalone_query=standalone_query,
+        product_names=product_names,
+        topic=rewrite["topic"]
+    )
+
+    decision = guardrail_result["decision"]
+
+    print("Guardrail decision:", decision)
+
+    print("Reason:", guardrail_result["reason"])
+
+    # Stop if clarification or rejection is needed
+
+    if decision in ["CLARIFY", "REJECT"]:
+
+        guardrail_response = guardrail_result["response"]
+
+        print("\nPHILIPS ASSISTANT:")
+        print(guardrail_response)
+
+        await save_session_message(
+            session_id,
+            root_agent.name,
+            guardrail_response,
+            "model"
+        )
+
+        print("\n" + "-" * 60)
+
+        return
+
+    # -------------------------------------
+    # STEP 3: RAG RETRIEVAL + GENERATION
+    # -------------------------------------
+
+    print(
+        "\n[3/4] Retrieving manual content "
         "and generating answer...\n"
     )
 
@@ -295,11 +458,11 @@ async def ask_agent(session_id, question):
     )
 
     # -------------------------------------
-    # STEP 3: RESPONSE STRUCTURING
+    # STEP 4: RESPONSE STRUCTURING
     # -------------------------------------
 
     print(
-        "\n[3/3] Structuring the generated answer...\n"
+        "\n[4/4] Structuring the generated answer...\n"
     )
 
     structured_answer = await structure_response(answer)
