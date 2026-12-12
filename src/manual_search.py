@@ -46,68 +46,93 @@ embedding_model = GoogleGenerativeAIEmbeddings(
 # 4. SEARCH FUNCTION
 # --------------------------------------------------
 
-def search_manuals(query, top_k=5, product_name=None):
+def search_manuals(
+    query,
+    top_k=5,
+    product_name=None,
+    product_names=None
+):
 
-    # Convert user query into an embedding
     query_vector = embedding_model.embed_query(query)
 
-    # English-only filter
-    if product_name:
-        query_filters = {
-            "$and": [
-                {"detected_language": "en"},
-                {"product_name": product_name}
-            ]
-        }
+    # Support both old single-product calls and new multi-product calls
+    if product_names:
+        products_to_search = list(dict.fromkeys(product_names))
+    elif product_name:
+        products_to_search = [product_name]
     else:
-        query_filters = {
-            "detected_language": "en"
-        }
-
-    # Perform semantic search
-    results = collection.query(
-        query_embeddings=[query_vector],
-        n_results=top_k,
-        where=query_filters,
-        include=[
-            "documents",
-            "metadatas",
-            "distances"
-        ]
-    )
+        products_to_search = None
 
     retrieved_chunks = []
 
-    documents = results["documents"][0]
-    metadatas = results["metadatas"][0]
-    distances = results["distances"][0]
+    # Search all products when no product filter is provided
+    if products_to_search is None:
+        search_filters = {"detected_language": "en"}
 
-    for text, metadata, distance in zip(
-        documents,
-        metadatas,
-        distances
-    ):
+        results = collection.query(
+            query_embeddings=[query_vector],
+            n_results=top_k,
+            where=search_filters,
+            include=["documents", "metadatas", "distances"]
+        )
 
-        retrieved_chunks.append({
-            "source_file": metadata.get("source_file"),
-            "product_name": metadata.get("product_name"),
-            "document_type": metadata.get("document_type"),
-            "page_number": metadata.get("page_label"),
-            "language": metadata.get("detected_language"),
-            "text": text,
-            "similarity_score": float(1 - distance)
-        })
+        result_sets = [results]
 
-        # Filter out weak semantic matches
-    MIN_SIMILARITY = 0.65
+    else:
+        # Retrieve independently for each requested product
+        result_sets = []
 
-    filtered_chunks = [
-        chunk
-        for chunk in retrieved_chunks
-        if chunk["similarity_score"] >= MIN_SIMILARITY
-    ]
+        for product in products_to_search:
 
-    return filtered_chunks
+            search_filters = {
+                "$and": [
+                    {"detected_language": "en"},
+                    {"product_name": product}
+                ]
+            }
+
+            results = collection.query(
+                query_embeddings=[query_vector],
+                n_results=top_k,
+                where=search_filters,
+                include=["documents", "metadatas", "distances"]
+            )
+
+            result_sets.append(results)
+
+    # Convert ChromaDB results into a common structure
+    for results in result_sets:
+
+        documents = results["documents"][0]
+        metadatas = results["metadatas"][0]
+        distances = results["distances"][0]
+
+        for text, metadata, distance in zip(
+            documents,
+            metadatas,
+            distances
+        ):
+
+            similarity = float(1 - distance)
+
+            if similarity >= 0.65:
+                retrieved_chunks.append({
+                    "source_file": metadata.get("source_file"),
+                    "product_name": metadata.get("product_name"),
+                    "document_type": metadata.get("document_type"),
+                    "page_number": metadata.get("page_label"),
+                    "language": metadata.get("detected_language"),
+                    "text": text,
+                    "similarity_score": similarity
+                })
+
+    # Sort all retrieved chunks by similarity
+    retrieved_chunks.sort(
+        key=lambda chunk: chunk["similarity_score"],
+        reverse=True
+    )
+
+    return retrieved_chunks
 
 
 # --------------------------------------------------
@@ -122,10 +147,7 @@ def display_results(retrieved_chunks):
         print("No relevant English results found.")
         return
 
-    for index, chunk in enumerate(
-        retrieved_chunks,
-        start=1
-    ):
+    for index, chunk in enumerate(retrieved_chunks, start=1):
 
         print(f"\nResult {index}")
 
@@ -134,12 +156,7 @@ def display_results(retrieved_chunks):
         print("Document type:", chunk["document_type"])
         print("Page:", chunk["page_number"])
         print("Language:", chunk["language"])
-
-        print(
-            "Similarity:",
-            f"{chunk['similarity_score']:.4f}"
-        )
-
+        print("Similarity:", f"{chunk['similarity_score']:.4f}")
         print("Content:", chunk["text"][:500])
 
         print("-" * 60)
@@ -170,7 +187,10 @@ if __name__ == "__main__":
             retrieved_chunks = search_manuals(
                 query=user_query,
                 top_k=5,
-                product_name="DreamWear Full Face Mask"
+                product_names=[
+                    "DreamWear Full Face Mask",
+                    "IntraSight Plus"
+                ]
             )
 
             display_results(retrieved_chunks)
