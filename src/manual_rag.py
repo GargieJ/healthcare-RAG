@@ -1,4 +1,4 @@
-
+                     
 import re
 from pathlib import Path
 
@@ -111,17 +111,77 @@ def verify_citations(answer, retrieved_chunks):
 # 5. GENERATE MANUAL ANSWER
 # ==========================================
 
-def generate_manual_answer(question, product_name=None):
+def generate_manual_answer(
+    question,
+    product_name=None,
+    product_names=None
+):
 
-    # Step 1: Retrieve relevant manual chunks
+    # Step 1: Resolve product filters
+
+    if product_names:
+        selected_products = list(dict.fromkeys(product_names))
+
+    elif product_name:
+        selected_products = [product_name]
+
+    else:
+        selected_products = None
+
+    is_comparison = (
+        selected_products is not None
+        and len(selected_products) > 1
+    )
+
+    # Step 2: Retrieve relevant manual chunks
 
     retrieved_chunks = search_manuals(
         query=question,
         top_k=5,
-        product_name=product_name
+        product_name=product_name,
+        product_names=selected_products
     )
 
-    # Step 2: Handle empty retrieval
+    # Step 3: Check whether every comparison product has evidence
+
+    if is_comparison:
+
+        retrieved_products = {
+            chunk["product_name"]
+            for chunk in retrieved_chunks
+        }
+
+        missing_products = [
+            product
+            for product in selected_products
+            if product not in retrieved_products
+        ]
+
+        if missing_products:
+
+            missing_text = ", ".join(missing_products)
+
+            answer = (
+                "I could not find sufficient relevant information "
+                f"in the retrieved manual excerpts for: {missing_text}. "
+                "Therefore, I cannot provide a reliable comparison "
+                "of all the requested products."
+            )
+
+            return {
+                "question": question,
+                "answer": answer,
+                "model_used": None,
+                "retrieved_chunks": retrieved_chunks,
+                "citation_verification": {
+                    "total_citations": 0,
+                    "verified_citations": [],
+                    "unverified_citations": [],
+                    "all_citations_valid": False
+                }
+            }
+
+    # Step 4: Handle empty retrieval
 
     if not retrieved_chunks:
 
@@ -141,7 +201,7 @@ def generate_manual_answer(question, product_name=None):
             }
         }
 
-    # Step 3: Prepare context
+    # Step 5: Prepare context
 
     context = ""
 
@@ -159,31 +219,75 @@ Content:
 --------------------------------
 """
 
-    # Step 4: Create prompt
+    # Step 6: Select appropriate instructions
+
+    if is_comparison:
+
+        task_instructions = f"""
+The user is asking for a comparison between these products:
+
+{", ".join(selected_products)}
+
+COMPARISON RULES:
+
+1. Compare the products using ONLY their respective retrieved
+   manual excerpts.
+2. Identify which product each piece of evidence belongs to.
+3. Do not transfer instructions, features, or intended uses
+   from one product to another.
+4. Compare only the aspect requested by the user.
+5. Explain similarities and differences where supported.
+6. If a particular comparison detail is unavailable for one
+   product, explicitly state that the manual does not provide it.
+7. Do not assume that missing information means the products
+   have the same feature or usage.
+8. Do not invent facts to make the comparison complete.
+9. Cite every important claim using the source filename
+   and page number.
+10. Keep citations separate. Never combine multiple sources
+    or page numbers into one citation.
+"""
+
+    else:
+
+        task_instructions = """
+Answer the user's question about the relevant Philips product.
+
+1. Use ONLY the retrieved manual excerpts.
+2. Do not invent facts, instructions, warnings, or figures.
+3. If the answer is unavailable, clearly state that the
+   retrieved excerpts do not provide enough information.
+4. Explain instructions in simple, clear language.
+5. Use numbered steps when explaining a procedure.
+6. Preserve important warnings and cautions.
+7. Do not contradict the manufacturer's instructions.
+8. Cite every important instruction using the source
+   filename and page number.
+"""
+
+    # Step 7: Create prompt
 
     prompt = f"""
 You are a Philips product manual assistant.
 
-Answer the user's question using ONLY the information
-provided in the retrieved manual context.
+Your task is to answer the user's question accurately
+using ONLY the retrieved manual context.
 
-RULES:
+GENERAL RULES:
 
-1. Do not invent facts, instructions, warnings, or figures.
-2. If the answer is not available in the context,
-   clearly state that the available manual excerpts
-   do not provide enough information.
-3. Explain instructions in simple, clear language.
-4. Use numbered steps when explaining a procedure.
-5. Preserve important warnings and cautions.
-6. Do not contradict the manufacturer's instructions.
-7. Cite every important instruction using the source
-   filename and page number.
-8. Do not cite information from outside the context.
+- Do not use external knowledge.
+- Do not invent facts or instructions.
+- Preserve important warnings and limitations.
+- Clearly communicate when the available evidence is insufficient.
+
+{task_instructions}
 
 CITATION FORMAT:
 
 [Source: Philips6.pdf, Page 9]
+
+Use one citation per source and page.
+Do not combine multiple pages or sources inside one citation.
 
 RETRIEVED MANUAL CONTEXT:
 
@@ -196,7 +300,7 @@ USER QUESTION:
 ANSWER:
 """
 
-    # Step 5: Try primary model, then fallback
+    # Step 8: Try primary model, then fallback
 
     models = [
         ("Gemini 3.8 Flash", primary_llm),
@@ -237,7 +341,7 @@ ANSWER:
 
             print("Switching to the next model...")
 
-    # Step 6: Handle model failures
+    # Step 9: Handle model failures
 
     if answer is None:
 
@@ -246,14 +350,14 @@ ANSWER:
             "Please try again later."
         )
 
-    # Step 7: Verify citations
+    # Step 10: Verify citations
 
     citation_verification = verify_citations(
         answer,
         retrieved_chunks
     )
 
-    # Step 8: Return complete result
+    # Step 11: Return complete result
 
     return {
         "question": question,
@@ -278,8 +382,6 @@ def display_result(result):
 
     print("\nModel used:", result["model_used"] or "None")
 
-    # Citation verification
-
     verification = result["citation_verification"]
 
     print("\nCitation Verification:")
@@ -287,8 +389,6 @@ def display_result(result):
     print("Verified citations:", verification["verified_citations"])
     print("Unverified citations:", verification["unverified_citations"])
     print("All citations valid:", verification["all_citations_valid"])
-
-    # Retrieved chunks
 
     print("\n" + "=" * 60)
     print("RETRIEVED CHUNKS")
@@ -310,11 +410,7 @@ def display_result(result):
         print("Product:", chunk["product_name"])
         print("Document type:", chunk["document_type"])
         print("Page:", chunk["page_number"])
-
-        print(
-            "Similarity:",
-            round(chunk["similarity_score"], 4)
-        )
+        print("Similarity:", round(chunk["similarity_score"], 4))
 
         print("\nContent:")
         print(chunk["text"])
@@ -337,14 +433,11 @@ if __name__ == "__main__":
         )
 
         if question.lower().strip() == "exit":
-
             print("Exiting Philips Manual RAG assistant.")
             break
 
         if not question.strip():
             continue
-
-        # Dynamic product selection
 
         product_name = input(
             "\nEnter product name "
@@ -353,8 +446,6 @@ if __name__ == "__main__":
 
         if not product_name:
             product_name = None
-
-        # Generate answer
 
         try:
 

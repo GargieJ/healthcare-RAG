@@ -5,10 +5,20 @@ import json
 import re
 from pathlib import Path
 
+
+# -----------------------------------------
+# PROJECT PATHS
+# -----------------------------------------
+
 BASE_DIR = Path(__file__).resolve().parent
 SRC_DIR = BASE_DIR / "src"
 
 sys.path.insert(0, str(SRC_DIR))
+
+
+# -----------------------------------------
+# IMPORTS
+# -----------------------------------------
 
 from google.adk.events import Event
 from google.adk.runners import Runner
@@ -16,6 +26,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from src.philips_agent.agent import root_agent
+from src.philips_agent.chat import structure_response
 from src.manual_rag import generate_manual_answer
 
 
@@ -40,6 +51,7 @@ runner = Runner(
 # -----------------------------------------
 
 def extract_text(event):
+
     if not event.content or not event.content.parts:
         return ""
 
@@ -67,7 +79,9 @@ def parse_rewriter_output(raw_output):
 
     try:
         result = json.loads(cleaned)
+
     except json.JSONDecodeError as error:
+
         raise ValueError(
             f"Query rewriter returned invalid JSON:\n{raw_output}"
         ) from error
@@ -81,10 +95,26 @@ def parse_rewriter_output(raw_output):
     ]
 
     for field in required_fields:
+
         if field not in result:
+
             raise ValueError(
                 f"Missing field in rewriter output: {field}"
             )
+
+    # Backward compatibility with older rewriter output
+    if "product_names" not in result:
+
+        if result["product_name"]:
+            result["product_names"] = [result["product_name"]]
+        else:
+            result["product_names"] = []
+
+    if not isinstance(result["product_names"], list):
+
+        raise ValueError(
+            "product_names must be a JSON list."
+        )
 
     return result
 
@@ -128,136 +158,136 @@ async def save_session_message(
 
 async def ask_agent(session_id, question):
 
-    # Check whether this session already has
-    # a previous user question.
-
-    session = await session_service.get_session(
-        app_name=APP_NAME,
-        user_id=USER_ID,
-        session_id=session_id
-    )
-
-    has_history = any(
-        event.author == "user"
-        for event in session.events
-    )
-
-    standalone_query = question
-    product_name = None
-
     # -------------------------------------
-    # STEP 1: CONTEXTUAL QUERY REWRITING
-    # -------------------------------------
-
-    if has_history:
-
-        print(
-            "\n[1/2] ADK is understanding "
-            "your question using conversation history...\n"
-        )
-
-        user_message = types.Content(
-            role="user",
-            parts=[
-                types.Part.from_text(text=question)
-            ]
-        )
-
-        rewritten_output = None
-
-        async for event in runner.run_async(
-            user_id=USER_ID,
-            session_id=session_id,
-            new_message=user_message
-        ):
-
-            if event.is_final_response():
-                rewritten_output = extract_text(event)
-
-        if not rewritten_output:
-            print("ADK did not return a query rewrite.")
-            return
-
-        try:
-            rewrite = parse_rewriter_output(
-                rewritten_output
-            )
-        except ValueError as error:
-            print(error)
-            return
-
-        if rewrite["needs_clarification"]:
-
-            clarification = (
-                rewrite["clarification_question"]
-                or "Could you clarify your question?"
-            )
-
-            print("\nPHILIPS ASSISTANT:")
-            print(clarification)
-
-            await save_session_message(
-                session_id,
-                root_agent.name,
-                clarification,
-                "model"
-            )
-
-            return
-
-        standalone_query = rewrite["standalone_query"]
-        product_name = rewrite["product_name"]
-
-        if not standalone_query:
-            print(
-                "The query rewriter did not produce "
-                "a standalone query."
-            )
-            return
-
-        print("Rewritten query:", standalone_query)
-        print("Detected product:", product_name or "Not specified")
-        print("Detected topic:", rewrite["topic"] or "Not specified")
-
-    else:
-
-        print(
-            "\n[1/2] First question detected. "
-            "Skipping ADK query rewriting.\n"
-        )
-
-        # Since Runner is bypassed, manually save
-        # the first user question in the session.
-
-        await save_session_message(
-            session_id,
-            "user",
-            question,
-            "user"
-        )
-
-    # -------------------------------------
-    # STEP 2: EXISTING RAG PIPELINE
+    # STEP 1: QUERY REWRITING
     # -------------------------------------
 
     print(
-        "\n[2/2] Retrieving manual content "
+        "\n[1/3] ADK is understanding your question "
+        "and identifying the relevant products...\n"
+    )
+
+    user_message = types.Content(
+        role="user",
+        parts=[
+            types.Part.from_text(text=question)
+        ]
+    )
+
+    rewritten_output = None
+
+    async for event in runner.run_async(
+        user_id=USER_ID,
+        session_id=session_id,
+        new_message=user_message
+    ):
+
+        if event.is_final_response():
+            rewritten_output = extract_text(event)
+
+    if not rewritten_output:
+
+        print("ADK did not return a query rewrite.")
+        return
+
+    try:
+
+        rewrite = parse_rewriter_output(
+            rewritten_output
+        )
+
+    except ValueError as error:
+
+        print(error)
+        return
+
+    # Handle clarification
+
+    if rewrite["needs_clarification"]:
+
+        clarification = (
+            rewrite["clarification_question"]
+            or "Could you clarify your question?"
+        )
+
+        print("\nPHILIPS ASSISTANT:")
+        print(clarification)
+
+        await save_session_message(
+            session_id,
+            root_agent.name,
+            clarification,
+            "model"
+        )
+
+        return
+
+    # Extract rewritten query and products
+
+    standalone_query = rewrite["standalone_query"]
+
+    product_names = rewrite["product_names"]
+
+    product_name = rewrite["product_name"]
+
+    if not standalone_query:
+
+        print(
+            "The query rewriter did not produce "
+            "a standalone query."
+        )
+        return
+
+    # Normalize product list
+
+    product_names = list(dict.fromkeys(product_names))
+
+    if len(product_names) == 1:
+        product_name = product_names[0]
+
+    elif len(product_names) > 1:
+        product_name = None
+
+    else:
+        product_name = None
+
+    print("Rewritten query:", standalone_query)
+
+    print(
+        "Detected products:",
+        ", ".join(product_names) if product_names
+        else "Not specified"
+    )
+
+    print(
+        "Detected topic:",
+        rewrite["topic"] or "Not specified"
+    )
+
+    # -------------------------------------
+    # STEP 2: RAG RETRIEVAL + GENERATION
+    # -------------------------------------
+
+    print(
+        "\n[2/3] Retrieving manual content "
         "and generating answer...\n"
     )
 
     result = generate_manual_answer(
         question=standalone_query,
-        product_name=product_name
+        product_name=product_name,
+        product_names=product_names or None
     )
 
     answer = result["answer"]
 
-    print("\nPHILIPS ASSISTANT:")
-    print(answer)
-
     verification = result["citation_verification"]
 
+    print("\nRAW RAG ANSWER:")
+    print(answer)
+
     print("\nCITATION VERIFICATION:")
+
     print(
         f"Total: {verification['total_citations']} | "
         f"Verified: {len(verification['verified_citations'])} | "
@@ -265,13 +295,26 @@ async def ask_agent(session_id, question):
     )
 
     # -------------------------------------
-    # SAVE RAG ANSWER IN ADK SESSION
+    # STEP 3: RESPONSE STRUCTURING
+    # -------------------------------------
+
+    print(
+        "\n[3/3] Structuring the generated answer...\n"
+    )
+
+    structured_answer = await structure_response(answer)
+
+    print("\nPHILIPS ASSISTANT:")
+    print(structured_answer)
+
+    # -------------------------------------
+    # SAVE FINAL ANSWER IN ADK SESSION
     # -------------------------------------
 
     await save_session_message(
         session_id,
         root_agent.name,
-        answer,
+        structured_answer,
         "model"
     )
 
@@ -290,8 +333,11 @@ async def main():
     )
 
     print("\nPHILIPS CONVERSATIONAL RAG")
+
     print("Session ID:", session.id)
+
     print("Type 'exit' to end the conversation.")
+
     print("-" * 60)
 
     while True:
@@ -299,6 +345,7 @@ async def main():
         question = input("\nYou: ").strip()
 
         if question.lower() in ["exit", "quit"]:
+
             print("\nConversation ended.")
             break
 
@@ -306,12 +353,14 @@ async def main():
             continue
 
         try:
+
             await ask_agent(
                 session_id=session.id,
                 question=question
             )
 
         except Exception as error:
+
             print(f"\nAn error occurred: {error}")
 
 
