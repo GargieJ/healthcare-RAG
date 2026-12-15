@@ -97,6 +97,16 @@ IMPORTANT DECISION RULES:
   are covered by the manuals.
 - When uncertain because the question is ambiguous, choose CLARIFY.
 - When clearly unrelated, choose REJECT.
+STRICT OUTPUT CONSTRAINTS:
+- Return the JSON object as a single-line response.
+- Never insert a newline inside a JSON string value.
+- The decision value must be exactly one of:
+  "ALLOW", "CLARIFY", or "REJECT".
+- Do not append whitespace, punctuation, or explanations
+  to the decision value.
+- Ensure every string value is valid JSON.
+- Double-check that the output can be parsed by a
+  standard JSON parser before returning it.
 
 OUTPUT FORMAT:
 

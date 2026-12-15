@@ -1,32 +1,54 @@
-
 import sys
+import asyncio
+import logging
+import time
 from pathlib import Path
 
 import streamlit as st
 
-# Make existing RAG modules importable
+
+# ==========================================
+# 1. LOGGING CONFIGURATION
+# ==========================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=(
+        "%(asctime)s | %(levelname)s | "
+        "%(name)s | %(message)s"
+    ),
+    datefmt="%H:%M:%S"
+)
+
+logger = logging.getLogger("PhilipsRAG")
+
+
+# ==========================================
+# 2. PROJECT IMPORTS
+# ==========================================
+
 BASE_DIR = Path(__file__).resolve().parent
 SRC_DIR = BASE_DIR / "src"
 
 sys.path.insert(0, str(SRC_DIR))
 
-from manual_rag import generate_manual_answer
+from src.philips_agent.pipeline import PhilipsRAGPipeline
 
 
 # ==========================================
-# 1. PAGE CONFIGURATION
+# 3. PAGE CONFIGURATION
 # ==========================================
 
 st.set_page_config(
     page_title="Philips Healthcare AI Assistant",
-    page_icon="🏥",
+    page_icon="🥼",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
 
 # ==========================================
-# 2. CUSTOM STYLING
+# 4. CUSTOM STYLING
 # ==========================================
 
 st.markdown("""
@@ -72,7 +94,7 @@ st.markdown("""
 
 
 # ==========================================
-# 3. PRODUCT CATALOGUE
+# 5. PRODUCT CATALOGUE
 # ==========================================
 
 PRODUCTS = [
@@ -89,20 +111,37 @@ PRODUCTS = [
 
 
 # ==========================================
-# 4. SESSION STATE
+# 6. SESSION STATE
 # ==========================================
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
+# Persistent event loop for asynchronous ADK operations.
+if "event_loop" not in st.session_state:
+    st.session_state.event_loop = asyncio.new_event_loop()
+
+# Initialize pipeline once per Streamlit session.
+if "pipeline" not in st.session_state:
+    st.session_state.pipeline = PhilipsRAGPipeline()
+
+# Create a persistent query-rewriter session.
+if "pipeline_session_id" not in st.session_state:
+
+    st.session_state.pipeline_session_id = (
+        st.session_state.event_loop.run_until_complete(
+            st.session_state.pipeline.create_session()
+        )
+    )
+
 
 # ==========================================
-# 5. SIDEBAR
+# 7. SIDEBAR
 # ==========================================
 
 with st.sidebar:
 
-    st.title("🏥 Philips AI")
+    st.title("🥼 Philips AI")
 
     st.caption("Healthcare Manual Assistant")
 
@@ -136,11 +175,30 @@ with st.sidebar:
     st.caption("🔎 Semantic Search")
     st.caption("🗄️ ChromaDB")
     st.caption("📚 Philips Product Manuals")
+    st.caption("🤖 Google ADK Multi-Agent Pipeline")
 
     st.divider()
 
-    if st.button("🗑️ Clear Conversation", use_container_width=True):
+    if st.button(
+        "🗑️ Clear Conversation",
+        use_container_width=True
+    ):
+
+        logger.info("CLEAR CONVERSATION REQUESTED")
+
         st.session_state.messages = []
+
+        # Start a fresh conversation with a fresh pipeline.
+        st.session_state.pipeline = PhilipsRAGPipeline()
+
+        st.session_state.pipeline_session_id = (
+            st.session_state.event_loop.run_until_complete(
+                st.session_state.pipeline.create_session()
+            )
+        )
+
+        logger.info("CONVERSATION RESET COMPLETED")
+
         st.rerun()
 
     st.caption(
@@ -151,7 +209,7 @@ with st.sidebar:
 
 
 # ==========================================
-# 6. MAIN HEADER
+# 8. MAIN HEADER
 # ==========================================
 
 st.markdown(
@@ -180,7 +238,98 @@ st.markdown("""
 
 
 # ==========================================
-# 7. DISPLAY PREVIOUS MESSAGES
+# 9. HELPER: DISPLAY RAG METADATA
+# ==========================================
+
+def display_result_metadata(result):
+
+    # Model information
+    if result.get("model_used"):
+
+        st.caption(
+            f"Generated using: {result['model_used']}"
+        )
+
+    # Citation verification
+    verification = result.get(
+        "citation_verification", {}
+    )
+
+    total = verification.get("total_citations", 0)
+
+    verified = len(
+        verification.get("verified_citations", [])
+    )
+
+    if total > 0 and verification.get("all_citations_valid"):
+
+        st.success(
+            f"Reference check: {verified}/{total} citations "
+            "match retrieved source pages."
+        )
+
+    elif total > 0:
+
+        st.warning(
+            f"Reference check: {verified}/{total} citations "
+            "match retrieved source pages."
+        )
+
+    else:
+
+        st.info("No citations detected in this answer.")
+
+    # Retrieved source passages
+    chunks = result.get("retrieved_chunks", [])
+
+    if chunks:
+
+        with st.expander(
+            f"📚 View retrieved passages ({len(chunks)})"
+        ):
+
+            for index, chunk in enumerate(chunks, start=1):
+
+                st.markdown(f"**Passage {index}**")
+
+                col1, col2 = st.columns(2)
+
+                with col1:
+
+                    st.caption(
+                        f"Source: {chunk.get('source_file')}"
+                    )
+
+                with col2:
+
+                    st.caption(
+                        f"Page: {chunk.get('page_number')}"
+                    )
+
+                st.caption(
+                    f"Product: {chunk.get('product_name')}"
+                )
+
+                score = chunk.get(
+                    "similarity_score", 0.0
+                )
+
+                st.progress(
+                    max(0.0, min(1.0, score))
+                )
+
+                st.caption(
+                    f"Similarity: {score:.4f}"
+                )
+
+                st.write(chunk.get("text", ""))
+
+                if index < len(chunks):
+                    st.divider()
+
+
+# ==========================================
+# 10. DISPLAY PREVIOUS MESSAGES
 # ==========================================
 
 for message in st.session_state.messages:
@@ -189,93 +338,29 @@ for message in st.session_state.messages:
 
         st.markdown(message["content"])
 
-        if message["role"] == "assistant" and "result" in message:
+        if (
+            message["role"] == "assistant"
+            and "result" in message
+        ):
 
             result = message["result"]
 
-            # Model information
-            if result.get("model_used"):
+            # Only ANSWERED responses have RAG metadata.
+            if result.get("rag_result"):
+
+                display_result_metadata(
+                    result["rag_result"]
+                )
+
+            elif result.get("status"):
+
                 st.caption(
-                    f"Generated using: {result['model_used']}"
+                    f"Pipeline status: {result['status']}"
                 )
-
-            # Citation verification
-            verification = result.get(
-                "citation_verification", {}
-            )
-
-            total = verification.get("total_citations", 0)
-            verified = len(
-                verification.get("verified_citations", [])
-            )
-
-            if total > 0 and verification.get("all_citations_valid"):
-                st.success(
-                    f"Reference check: {verified}/{total} citations "
-                    "match retrieved source pages."
-                )
-
-            elif total > 0:
-                st.warning(
-                    f"Reference check: {verified}/{total} citations "
-                    "match retrieved source pages."
-                )
-
-            else:
-                st.info("No citations detected in this answer.")
-
-            # Retrieved source passages
-            chunks = result.get("retrieved_chunks", [])
-
-            if chunks:
-
-                with st.expander(
-                    f"📚 View retrieved passages ({len(chunks)})"
-                ):
-
-                    for index, chunk in enumerate(chunks, start=1):
-
-                        st.markdown(f"**Passage {index}**")
-
-                        col1, col2 = st.columns(2)
-
-                        with col1:
-                            st.caption(
-                                f"Source: {chunk.get('source_file')}"
-                            )
-
-                        with col2:
-                            st.caption(
-                                f"Page: {chunk.get('page_number')}"
-                            )
-
-                        st.caption(
-                            f"Product: {chunk.get('product_name')}"
-                        )
-
-                        st.progress(
-                            max(
-                                0.0,
-                                min(
-                                    1.0,
-                                    chunk.get("similarity_score", 0.0)
-                                )
-                            )
-                        )
-
-                        st.caption(
-                            "Similarity: "
-                            f"{chunk.get('similarity_score', 0):.4f}"
-                        )
-
-                        st.write(chunk.get("text", ""))
-
-                        if index < len(chunks):
-                            st.divider()
 
 
 # ==========================================
-# 8. CHAT INPUT
+# 11. CHAT INPUT
 # ==========================================
 
 question = st.chat_input(
@@ -284,10 +369,17 @@ question = st.chat_input(
 
 
 # ==========================================
-# 9. PROCESS USER QUESTION
+# 12. PROCESS USER QUESTION
 # ==========================================
 
 if question:
+
+    request_start = time.perf_counter()
+
+    logger.info(
+        "STREAMLIT REQUEST STARTED | Question: %s",
+        question
+    )
 
     # Display user message
     st.session_state.messages.append({
@@ -298,105 +390,81 @@ if question:
     with st.chat_message("user"):
         st.markdown(question)
 
-    # Generate RAG answer
+    # Generate response using the complete ADK pipeline.
     with st.chat_message("assistant"):
 
         with st.spinner(
-            "Searching Philips manuals and generating your answer..."
+            "Understanding your question and checking Philips manuals..."
         ):
 
             try:
 
-                result = generate_manual_answer(
-                    question=question,
-                    product_name=product_filter
+                logger.info(
+                    "STREAMLIT | SUBMITTING QUESTION TO PIPELINE"
                 )
 
-                answer = result.get(
+                pipeline_result = (
+                    st.session_state.event_loop.run_until_complete(
+                        st.session_state.pipeline.ask(
+                            session_id=st.session_state.pipeline_session_id,
+                            question=question,
+                            product_filter=product_filter
+                        )
+                    )
+                )
+
+                logger.info(
+                    "STREAMLIT | PIPELINE RETURNED SUCCESSFULLY"
+                )
+
+                answer = pipeline_result.get(
                     "answer",
                     "Unable to generate an answer."
                 )
 
+                status = pipeline_result.get("status")
+
+                # Display answer
                 st.markdown(answer)
 
-                # Model information
-                if result.get("model_used"):
-                    st.caption(
-                        f"Generated using: {result['model_used']}"
-                    )
+                # Display RAG metadata only when retrieval ran.
+                rag_result = pipeline_result.get("rag_result")
 
-                # Citation verification
-                verification = result.get(
-                    "citation_verification", {}
-                )
+                if rag_result:
 
-                total = verification.get("total_citations", 0)
-                verified = len(
-                    verification.get("verified_citations", [])
-                )
-
-                if total > 0 and verification.get("all_citations_valid"):
-                    st.success(
-                        f"Reference check: {verified}/{total} citations "
-                        "match retrieved source pages."
-                    )
-
-                elif total > 0:
-                    st.warning(
-                        f"Reference check: {verified}/{total} citations "
-                        "match retrieved source pages."
-                    )
+                    display_result_metadata(rag_result)
 
                 else:
-                    st.info("No citations detected in this answer.")
 
-                # Retrieved passages
-                chunks = result.get("retrieved_chunks", [])
+                    st.caption(
+                        f"Pipeline status: {status}"
+                    )
 
-                if chunks:
-
-                    with st.expander(
-                        f"📚 View retrieved passages ({len(chunks)})"
-                    ):
-
-                        for index, chunk in enumerate(chunks, start=1):
-
-                            st.markdown(f"**Passage {index}**")
-
-                            st.caption(
-                                f"Source: {chunk.get('source_file')} | "
-                                f"Page: {chunk.get('page_number')}"
-                            )
-
-                            st.caption(
-                                f"Product: {chunk.get('product_name')}"
-                            )
-
-                            score = chunk.get("similarity_score", 0)
-
-                            st.progress(
-                                max(0.0, min(1.0, score))
-                            )
-
-                            st.caption(f"Similarity: {score:.4f}")
-
-                            st.write(chunk.get("text", ""))
-
-                            if index < len(chunks):
-                                st.divider()
-
-                # Save assistant response
+                # Save complete pipeline result.
                 st.session_state.messages.append({
                     "role": "assistant",
                     "content": answer,
-                    "result": result
+                    "result": pipeline_result
                 })
 
             except Exception:
+
+                logger.exception(
+                    "STREAMLIT | HEALTHCARE RAG PIPELINE FAILED"
+                )
+
                 st.error(
                     "Something went wrong while processing your "
                     "question. Please check the terminal for details."
                 )
 
-                import logging
-                logging.exception("RAG query failed")
+            finally:
+
+                total_duration = (
+                    time.perf_counter() - request_start
+                )
+
+                logger.info(
+                    "STREAMLIT REQUEST FINISHED | Total duration: %.2f seconds",
+                    total_duration
+                )

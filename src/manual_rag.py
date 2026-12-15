@@ -9,7 +9,7 @@ from langchain_google_genai.chat_models import (
     GoogleRateLimitError
 )
 
-from manual_search import search_manuals
+from src.manual_search import search_manuals
 
 
 # ==========================================
