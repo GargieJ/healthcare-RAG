@@ -1,4 +1,4 @@
-                     
+
 import re
 from pathlib import Path
 
@@ -47,7 +47,6 @@ def extract_answer(response):
         return content
 
     if isinstance(content, list):
-
         return "\n".join(
             block["text"]
             for block in content
@@ -108,11 +107,44 @@ def verify_citations(answer, retrieved_chunks):
 
 
 # ==========================================
-# 5. GENERATE MANUAL ANSWER
+# 5. RETRIEVE MANUAL CHUNKS
 # ==========================================
 
-def generate_manual_answer(
+def retrieve_manual_chunks(
     question,
+    product_name=None,
+    product_names=None,
+    top_k=5
+):
+
+    if product_names:
+        selected_products = list(
+            dict.fromkeys(product_names)
+        )
+
+    elif product_name:
+        selected_products = [product_name]
+
+    else:
+        selected_products = None
+
+    retrieved_chunks = search_manuals(
+        query=question,
+        top_k=top_k,
+        product_name=product_name,
+        product_names=selected_products
+    )
+
+    return retrieved_chunks
+
+
+# ==========================================
+# 6. GENERATE ANSWER FROM APPROVED CHUNKS
+# ==========================================
+
+def generate_answer_from_chunks(
+    question,
+    retrieved_chunks,
     product_name=None,
     product_names=None
 ):
@@ -120,7 +152,9 @@ def generate_manual_answer(
     # Step 1: Resolve product filters
 
     if product_names:
-        selected_products = list(dict.fromkeys(product_names))
+        selected_products = list(
+            dict.fromkeys(product_names)
+        )
 
     elif product_name:
         selected_products = [product_name]
@@ -133,16 +167,7 @@ def generate_manual_answer(
         and len(selected_products) > 1
     )
 
-    # Step 2: Retrieve relevant manual chunks
-
-    retrieved_chunks = search_manuals(
-        query=question,
-        top_k=5,
-        product_name=product_name,
-        product_names=selected_products
-    )
-
-    # Step 3: Check whether every comparison product has evidence
+    # Step 2: Check comparison evidence
 
     if is_comparison:
 
@@ -163,9 +188,9 @@ def generate_manual_answer(
 
             answer = (
                 "I could not find sufficient relevant information "
-                f"in the retrieved manual excerpts for: {missing_text}. "
-                "Therefore, I cannot provide a reliable comparison "
-                "of all the requested products."
+                "in the retrieved manual excerpts for: "
+                f"{missing_text}. Therefore, I cannot provide "
+                "a reliable comparison of all the requested products."
             )
 
             return {
@@ -181,7 +206,7 @@ def generate_manual_answer(
                 }
             }
 
-    # Step 4: Handle empty retrieval
+    # Step 3: Handle empty retrieval
 
     if not retrieved_chunks:
 
@@ -201,7 +226,7 @@ def generate_manual_answer(
             }
         }
 
-    # Step 5: Prepare context
+    # Step 4: Prepare retrieved context
 
     context = ""
 
@@ -219,7 +244,7 @@ Content:
 --------------------------------
 """
 
-    # Step 6: Select appropriate instructions
+    # Step 5: Select task instructions
 
     if is_comparison:
 
@@ -230,16 +255,15 @@ The user is asking for a comparison between these products:
 
 COMPARISON RULES:
 
-1. Compare the products using ONLY their respective retrieved
-   manual excerpts.
+1. Compare products using ONLY their respective retrieved excerpts.
 2. Identify which product each piece of evidence belongs to.
 3. Do not transfer instructions, features, or intended uses
    from one product to another.
 4. Compare only the aspect requested by the user.
 5. Explain similarities and differences where supported.
-6. If a particular comparison detail is unavailable for one
-   product, explicitly state that the manual does not provide it.
-7. Do not assume that missing information means the products
+6. If a comparison detail is unavailable for one product,
+   explicitly state that the manual does not provide it.
+7. Do not assume missing information means the products
    have the same feature or usage.
 8. Do not invent facts to make the comparison complete.
 9. Cite every important claim using the source filename
@@ -265,7 +289,7 @@ Answer the user's question about the relevant Philips product.
    filename and page number.
 """
 
-    # Step 7: Create prompt
+    # Step 6: Create prompt
 
     prompt = f"""
 You are a Philips product manual assistant.
@@ -300,7 +324,7 @@ USER QUESTION:
 ANSWER:
 """
 
-    # Step 8: Try primary model, then fallback
+    # Step 7: Try primary model, then fallback
 
     models = [
         ("Gemini 3.8 Flash", primary_llm),
@@ -341,7 +365,7 @@ ANSWER:
 
             print("Switching to the next model...")
 
-    # Step 9: Handle model failures
+    # Step 8: Handle model failures
 
     if answer is None:
 
@@ -350,14 +374,14 @@ ANSWER:
             "Please try again later."
         )
 
-    # Step 10: Verify citations
+    # Step 9: Verify citations against approved chunks
 
     citation_verification = verify_citations(
         answer,
         retrieved_chunks
     )
 
-    # Step 11: Return complete result
+    # Step 10: Return complete result
 
     return {
         "question": question,
@@ -369,7 +393,31 @@ ANSWER:
 
 
 # ==========================================
-# 6. DISPLAY RESULTS
+# 7. BACKWARD-COMPATIBLE GENERATION FUNCTION
+# ==========================================
+
+def generate_manual_answer(
+    question,
+    product_name=None,
+    product_names=None
+):
+
+    retrieved_chunks = retrieve_manual_chunks(
+        question=question,
+        product_name=product_name,
+        product_names=product_names
+    )
+
+    return generate_answer_from_chunks(
+        question=question,
+        retrieved_chunks=retrieved_chunks,
+        product_name=product_name,
+        product_names=product_names
+    )
+
+
+# ==========================================
+# 8. DISPLAY RESULTS
 # ==========================================
 
 def display_result(result):
@@ -417,7 +465,7 @@ def display_result(result):
 
 
 # ==========================================
-# 7. MAIN INTERACTION LOOP
+# 9. MAIN INTERACTION LOOP
 # ==========================================
 
 if __name__ == "__main__":
